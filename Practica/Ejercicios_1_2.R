@@ -10,6 +10,31 @@ library(sp)
 # Seteamos el directorio de trabajo
 setwd(dirname(getActiveDocumentContext()$path))
 
+# funcion general
+comparar_residuos <- function(residuos, datos, 
+                              cols = c("longitud", "latitud"),
+                              pch = 15, cex_mapa = 3.2, asp = NA,
+                              xlab = "Longitud", ylab = "Latitud") {
+  k <- length(residuos)
+  lim <- max(abs(unlist(residuos)))
+  color_de <- function(e) hcl.colors(100, "Blue-Red 3")[cut(e, breaks = seq(-lim, lim, length.out = 101), labels = FALSE)]
+  par(mfrow = c(2, k))
+  for (nm in names(residuos))
+    plot(datos[[cols[1]]], datos[[cols[2]]], pch = pch, cex = cex_mapa, 
+         col = color_de(as.numeric(residuos[[nm]])), asp = asp,
+         xlab = xlab, ylab = ylab, main = paste("Residuos de", nm))
+  for (nm in names(residuos)) {
+    e <- as.numeric(residuos[[nm]])
+    rezago <- lag.listw(lw, e)
+    plot(e, rezago, pch = 16, cex = 0.6, xlab = "Residuo", ylab = "Promedio de los residuos vecinos",
+         main = paste("Residuos de", nm), xlim = c(-lim, lim), ylim = c(-lim, lim))
+    abline(h = 0, v = 0, lty = 3)
+    abline(lm(rezago ~ e), col = "red", lwd = 2)
+  }
+  par(mfrow = c(1, 1))
+  sapply(residuos, function(e) round(unname(coef(lm(lag.listw(lw, as.numeric(e)) ~ as.numeric(e)))[2]), 3))
+}
+
 
 # Problema 1 - Precios de viviendas -----------------------------
 
@@ -34,7 +59,8 @@ plot(lon, lat, pch = 15, cex = 3.2, col = colores,
 
 # Coordenadas
 coordenadas = cbind(lon, lat) 
-head(coordenadas)
+coordenadas[1:21,]
+
 # cada celda está separada de la siguiente por 0.01 grados.
 plot(coordenadas, pch = 21, bg = "white", cex = 2, col = "gray70",
      xlab = "Longitud", ylab = "Latitud", asp = 1)
@@ -51,7 +77,7 @@ vecinos <- dnearneigh(coordenadas, 0, 1.1, longlat = TRUE)
  
 # longlat = TRUE le dice a dnearneigh que las coordenadas son 
 # longitud y latitud (grados), y que por lo tanto tiene que calcular 
-# la distancia en kilómetros usando la de la Tierra como esfera:
+# la distancia en kilómetros usando la Tierra como esfera:
 # distancia más corta entre dos puntos sobre la superficie de una esfera.
 
 vecinos[[1]] 
@@ -102,8 +128,8 @@ plot(vecinos, coordenadas, add = TRUE, col = "steelblue", lwd = 0.4, points = FA
 
 
 # k vecinos 
-vecinos <- knn2nb(knearneigh(coordenadas, k = 5))
-vecinos[[1]] 
+vecinos <- knn2nb(knearneigh(coordenadas, k = 5, longlat = TRUE))
+vecinos[[4]] 
 vecinos
 
 # Todas las celdas tienen exactamente 5 vecinos (por construcción).
@@ -116,10 +142,13 @@ plot(lon, lat, pch = 20, cex = 0.5, col = "gray40",
      xlab = "Longitud", ylab = "Latitud", main = "Grafo de vecindad", asp = 1)
 plot(vecinos, coordenadas, add = TRUE, col = "steelblue", lwd = 0.4, points = FALSE)
 
+
 # lw es la matriz de pesos pero en forma de lista (algunas funciones la
 # necesitan asi)
 lw <- nb2listw(vecinos, style = "W")            # normalizada por filas
 lw
+
+W <- listw2mat(lw)
 
 # El total de pares con peso no nulo es 4*3+72*5+324*8 = 12+360+2592 = 2964
 # El promedio de vecinos por celda es 2964 / 400 = 7.41
@@ -227,26 +256,6 @@ res_sar <- as.numeric(residuals(sar1))
 # residuo de cada barrio contra el promedio de los residuos de sus vecinos
 # (la pendiente de la recta es el I de Moran). Se define una función porque
 # se vuelve a usar en los problemas siguientes.
-comparar_residuos <- function(residuos, datos, cex_mapa = 3.2) {
-  k <- length(residuos)
-  lim <- max(abs(unlist(residuos)))
-  color_de <- function(e) hcl.colors(100, "Blue-Red 3")[cut(e, breaks = seq(-lim, lim, length.out = 101), labels = FALSE)]
-  par(mfrow = c(2, k))
-  for (nm in names(residuos))
-    plot(datos$longitud, datos$latitud, pch = 15, cex = cex_mapa, col = color_de(as.numeric(residuos[[nm]])),
-         xlab = "Longitud", ylab = "Latitud", main = paste("Residuos de", nm))
-  for (nm in names(residuos)) {
-    e <- as.numeric(residuos[[nm]])
-    rezago <- lag.listw(lw, e)
-    plot(e, rezago, pch = 16, cex = 0.6, xlab = "Residuo", ylab = "Promedio de los residuos vecinos",
-         main = paste("Residuos de", nm), xlim = c(-lim, lim), ylim = c(-lim, lim))
-    abline(h = 0, v = 0, lty = 3)
-    abline(lm(rezago ~ e), col = "red", lwd = 2)
-  }
-  par(mfrow = c(1, 1))
-  sapply(residuos, function(e) round(unname(coef(lm(lag.listw(lw, as.numeric(e)) ~ as.numeric(e)))[2]), 3))   # I de Moran
-}
-
 comparar_residuos(list(MCO = res_mco, SAR = res_sar), viviendas1)
 
 # El mapa de MCO tiene zonas contiguas del mismo signo; el del SAR se ve más
@@ -271,6 +280,7 @@ Y2 = viviendas2$precio
 
 # Autocorrelación espacial en el precio 
 moran.test(Y2, lw)
+
 # Autocorrelación espacial en los residuos
 lm.morantest(mco2, lw)
 
@@ -292,6 +302,7 @@ tabla <- data.frame(parametros = sapply(modelos, function(m) attr(logLik(m), "df
                     AIC = sapply(modelos, AIC))
 tabla$dif_AIC <- tabla$AIC - min(tabla$AIC)
 round(tabla[order(tabla$AIC), ], 1)
+
 
 # Nos quedamos con un SDM.
 
