@@ -100,6 +100,7 @@ una_replica <- function(disenio, b, modelos, sortear_prueba, ajustar, predecir, 
 # Problema 3 - Zinc en la llanura del río Mosa (datos meuse) -------------------
 
 data(meuse)
+
 meuse$lzinc <- log(meuse$zinc)
 meuse$raiz_dist <- sqrt(meuse$dist)
 lon = meuse$x
@@ -251,6 +252,8 @@ round(sensibilidad, 3)
 # más vecinos, lambda cambia porque cada punto se promedia con otros más
 # lejanos. No hay una elección "correcta"; conviene probar varias.
 
+# usar validacion cruzada para elegir el k optimo
+
 # h) ---
 
 # Correlograma de los residuos de modelo_lineal: índice de Moran por orden de
@@ -342,7 +345,7 @@ una_replica(disenio = 200, b = 1,
 
 # k) ---
 
-B <- 30
+B <- 100
 res_cv <- do.call(rbind, lapply(tam, function(s) do.call(rbind, lapply(1:B, function(b)
   una_replica(disenio = s, b = b,
               modelos = c("MCO", "SEM"),
@@ -382,7 +385,7 @@ legend("topleft", c("MCO", "SEM"), fill = c("#C9D7E6", "#F4C9C9"), bty = "n")
 #   ldelitos    : log de los delitos del mes por km2
 #   lestab      : log de establecimientos comerciales por km2 (se calcula desde
 #                 tot_establishments y area_km2, ambas columnas del CSV)
-#   comuna      : comuna a la que pertenece el barrio
+#   municipio      : municipio a la que pertenece el barrio
 # El CSV incluye otras columnas que no se usan, pero quedan disponibles para variantes:
 # accommodates, bathrooms, beds, tot_crimes, tot_traffic, min_dist_uni, average_tfi,
 # tot_universities, number_hospitals, tot_establishments, area_km2, precio_relativo
@@ -464,15 +467,15 @@ plot(st_geometry(barrios), col = colores_r, border = "white", main = "Residuos d
 # e) ---
 
 # Validación cruzada con dos diseños: puntos de prueba sueltos (barrios al azar) y
-# bloques (comunas enteras). Se sortea hasta reunir al menos el 30% de los barrios.
-# Se comparan el modelo lineal, el SAR, el SEM y el SDM.
+# bloques (municipios enteros). Se sortea hasta reunir al menos el 30% de los barrios.
+# Se comparan el modelo lineal, el SAR, el SEM, el SDM y el SAC.
 sortear_prueba <- function(diseno) {
   prueba <- rep(FALSE, n)
   if (diseno == "azar") {
     prueba[sample(n, ceiling(0.30 * n))] <- TRUE
   } else {
-    for (cm in sample(unique(barrios$comuna))) {
-      prueba[barrios$comuna == cm] <- TRUE
+    for (cm in sample(unique(barrios$municipio))) {
+      prueba[barrios$municipio == cm] <- TRUE
       if (mean(prueba) >= 0.30) break
     }
   }
@@ -488,58 +491,82 @@ X2 <- cbind(X1, W %*% X1[, -1])                                   # (1, X, W X) 
 V_theta  <- calcular_V_theta(W)
 Ai_theta <- lapply(grilla_cv, function(th) solve(I - th * W))
 
-# Ajuste por máxima verosimilitud con el entrenamiento (tr): SEM (media X beta) o
-# SDM (media (I - rho W)^{-1} X beta); beta y sigma^2 por mínimos cuadrados generalizados
+# Ajuste por máxima verosimilitud con el entrenamiento (tr): SEM (media X beta),
+# SAR y SDM (media (I - rho W)^{-1} X beta), o SAC (dos parámetros: rho en el lag
+# y lambda en el error, con grilla doble). beta y sigma^2 por GLS.
 ajustar <- function(modelo, tr) {
   mejor <- list(ll = -Inf)
-  for (k in seq_along(grilla_cv)) {
-    R <- chol(V_theta[[k]][tr, tr])
-    Xm <- switch(modelo, SEM = X1, SAR = Ai_theta[[k]] %*% X1, SDM = Ai_theta[[k]] %*% X2)
-    Z <- backsolve(R, Xm[tr, , drop = FALSE], transpose = TRUE)
-    z <- backsolve(R, y[tr], transpose = TRUE)
-    b <- solve(crossprod(Z), crossprod(Z, z))
-    s2 <- sum((z - Z %*% b)^2) / length(tr)
-    ll <- -(length(tr) / 2) * log(s2) - sum(log(diag(R)))
-    if (ll > mejor$ll) mejor <- list(ll = ll, k = k, b = as.numeric(b), theta = grilla_cv[k], Xm = Xm)
+  if (modelo == "SAC") {
+    # SAC: Y = rho W Y + X beta + u, u = lambda W u + epsilon.
+    # m = (I - rho W)^{-1} X beta,  V(Y) = (I - rho W)^{-1} V(u) (I - rho W)^{-T},
+    # con V(u) = ((I - lambda W)'(I - lambda W))^{-1}.
+    for (kr in seq_along(grilla_cv)) {
+      Ai <- Ai_theta[[kr]]
+      Xm_sac <- Ai %*% X1
+      for (kl in seq_along(grilla_cv)) {
+        V_Y <- Ai %*% V_theta[[kl]] %*% t(Ai)
+        R <- tryCatch(chol(V_Y[tr, tr]), error = function(e) NULL)
+        if (is.null(R)) next
+        Z <- backsolve(R, Xm_sac[tr, , drop = FALSE], transpose = TRUE)
+        z <- backsolve(R, y[tr], transpose = TRUE)
+        b <- solve(crossprod(Z), crossprod(Z, z))
+        s2 <- sum((z - Z %*% b)^2) / length(tr)
+        ll <- -(length(tr) / 2) * log(s2) - sum(log(diag(R)))
+        if (ll > mejor$ll) mejor <- list(ll = ll, rho = grilla_cv[kr], lambda = grilla_cv[kl],
+                                         b = as.numeric(b), Xm = Xm_sac, V = V_Y)
+      }
+    }
+  } else {
+    for (k in seq_along(grilla_cv)) {
+      R <- chol(V_theta[[k]][tr, tr])
+      Xm <- switch(modelo, SEM = X1, SAR = Ai_theta[[k]] %*% X1, SDM = Ai_theta[[k]] %*% X2)
+      Z <- backsolve(R, Xm[tr, , drop = FALSE], transpose = TRUE)
+      z <- backsolve(R, y[tr], transpose = TRUE)
+      b <- solve(crossprod(Z), crossprod(Z, z))
+      s2 <- sum((z - Z %*% b)^2) / length(tr)
+      ll <- -(length(tr) / 2) * log(s2) - sum(log(diag(R)))
+      if (ll > mejor$ll) mejor <- list(ll = ll, k = k, b = as.numeric(b), theta = grilla_cv[k], Xm = Xm)
+    }
   }
   mejor
 }
 
-# Esperanza condicional de la normal: m_te + V_te,tr V_tr,tr^{-1} (y_tr - m_tr)
+# Esperanza condicional de la normal: m_te + V_te,tr V_tr,tr^{-1} (y_tr - m_tr).
+# En SAC la V ya viene en el ajuste; en el resto, se toma de V_theta[[k]].
 predecir <- function(ajuste, tr, te) {
-  V <- V_theta[[ajuste$k]]
+  V <- if (!is.null(ajuste$V)) ajuste$V else V_theta[[ajuste$k]]
   m <- as.numeric(ajuste$Xm %*% ajuste$b)
   as.numeric(m[te] + V[te, tr] %*% solve(V[tr, tr], y[tr] - m[tr]))
 }
 
 una_replica(disenio = "azar", b = 1,
-            modelos = c("MCO", "SAR", "SEM", "SDM"),
+            modelos = c("MCO", "SAR", "SEM", "SDM", "SAC"),
             sortear_prueba = sortear_prueba,
             ajustar = ajustar,
             predecir = predecir,
-            semilla = function(d, b) 1000 * b + (d == "comunas"))
+            semilla = function(d, b) 1000 * b + (d == "municipios"))
 
 B <- 30
-res_cv <- do.call(rbind, lapply(c("azar", "comunas"), function(dis) do.call(rbind, lapply(1:B, function(b)
+res_cv <- do.call(rbind, lapply(c("azar", "municipios"), function(dis) do.call(rbind, lapply(1:B, function(b)
   una_replica(disenio = dis, b = b,
-              modelos = c("MCO", "SAR", "SEM", "SDM"),
+              modelos = c("MCO", "SAR", "SEM", "SDM", "SAC"),
               sortear_prueba = sortear_prueba,
               ajustar = ajustar,
               predecir = predecir,
-              semilla = function(d, b) 1000 * b + (d == "comunas"))))))
+              semilla = function(d, b) 1000 * b + (d == "municipios"))))))
 
-resumen_cv <- aggregate(cbind(n_prueba, MCO, SAR, SEM, SDM) ~ disenio, data = res_cv, FUN = mean)
+resumen_cv <- aggregate(cbind(n_prueba, MCO, SAR, SEM, SDM, SAC) ~ disenio, data = res_cv, FUN = mean)
 cbind(disenio = resumen_cv$disenio, round(resumen_cv[, -1], 3))
 
 # Boxplots del RMSE de cada modelo, un panel por diseño. Colores pasteles y leyenda
 # a la derecha, fuera del área de gráfico.
-modelos <- c("MCO", "SAR", "SEM", "SDM")
-colores <- c("#E5E5E5", "#C9E4CA", "#C9D7E6", "#F4C9C9")             # gris, verde, azul, rosa pasteles
-titulos <- c(azar = "Barrios al azar", comunas = "Comunas enteras")
+modelos <- c("MCO", "SAR", "SEM", "SDM", "SAC")
+colores <- c("#E5E5E5", "#C9E4CA", "#C9D7E6", "#F4C9C9", "#F0E0C9")   # gris, verde, azul, rosa, beige pasteles
+titulos <- c(azar = "Barrios al azar", municipios = "Municipios enteros")
 rango_y <- range(res_cv[, modelos])
 
 par(mfrow = c(1, 2), mar = c(4, 4, 3, 1), oma = c(3, 0, 0, 0), xpd = NA)
-for (dis in c("azar", "comunas"))
+for (dis in c("azar", "municipios"))
   boxplot(res_cv[res_cv$disenio == dis, modelos], col = colores, names = modelos,
           ylim = rango_y, main = titulos[dis], ylab = "RMSE de prueba",
           xlab = "", border = "gray30")
@@ -552,19 +579,40 @@ par(mar = c(5, 4, 4, 2) + 0.1, xpd = FALSE)
 # f) ---
 
 # Los tres modelos espaciales mejoran la predicción. Con barrios al azar, el RMSE
-# pasa de 0.222 (modelo_lineal) a 0.215 (SAR), 0.188 (SEM) y 0.165 (SDM); con comunas
+# pasa de 0.222 (modelo_lineal) a 0.215 (SAR), 0.188 (SEM) y 0.165 (SDM); con municipios
 # enteras, de 0.243 a 0.234 (SAR), 0.212 (SEM) y 0.182 (SDM).
 #
 # El SAR aporta poco; el SEM y el SDM aportan mucho más. Entre el SEM y el SDM, el
-# SDM es claramente mejor en los dos diseños, y con comunas enteras aún más:
+# SDM es claramente mejor en los dos diseños, y con municipios enteras aún más:
 # predecir barrios cuyos vecinos inmediatos también son prueba se beneficia de usar
 # los rezagos de las covariables (que están disponibles para todos los barrios, aun
 # los de prueba).
 #
-# La validación por comunas es más exigente para todos (el RMSE del modelo lineal
+# La validación por municipios es más exigente para todos (el RMSE del modelo lineal
 # sube de 0.222 a 0.243), pero el orden entre los modelos no cambia.
 #
 # Hay réplicas en las que los modelos espaciales predicen peor que el modelo lineal:
 # por ejemplo, cuando los barrios de prueba son barrios donde el modelo lineal ya
 # acertaba muy bien. En la mayoría de las réplicas, de todas formas, el SEM y el
 # SDM lo superan.
+
+# g) ---
+
+# Modelos ajustados con la muestra completa (para comparar coeficientes y AIC)
+sar4  <- lagsarlm(lp_rel ~ ldelitos + prop_entero + lestab, data = barrios, listw = lw)
+sdm4  <- lagsarlm(lp_rel ~ ldelitos + prop_entero + lestab, data = barrios, listw = lw, Durbin = TRUE)
+sem4  <- errorsarlm(lp_rel ~ ldelitos + prop_entero + lestab, data = barrios, listw = lw)
+sac4  <- sacsarlm(lp_rel ~ ldelitos + prop_entero + lestab, data = barrios, listw = lw)
+
+# Test de Moran sobre los residuos de cada modelo
+modelos_esp <- list(SAR = sar4, SDM = sdm4, SEM = sem4, SAC = sac4)
+tabla_moran <- t(sapply(modelos_esp, function(mod) {
+  mt <- moran.test(as.numeric(residuals(mod)), lw)
+  c(I = unname(mt$estimate["Moran I statistic"]),
+    p_valor = mt$p.value)
+}))
+round(tabla_moran, 3)
+
+# Si ningún test rechaza, los modelos espaciales capturan la autocorrelación que
+# dejaba el MCO. Si alguno todavía rechaza, su especificación no alcanza para
+# absorber toda la dependencia espacial.
